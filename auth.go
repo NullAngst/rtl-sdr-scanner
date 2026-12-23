@@ -42,19 +42,29 @@ func hashPassword(pw string) (string, error) {
 	return fmt.Sprintf("pbkdf2-sha256$%d$%s$%s", pbkdf2Iter, enc.EncodeToString(salt), enc.EncodeToString(key)), nil
 }
 
-func checkPassword(stored, pw string) bool {
+// parseHash splits a stored hash. ok is false for anything that could never
+// match a password.
+func parseHash(stored string) (iter int, salt, key []byte, ok bool) {
 	parts := strings.Split(stored, "$")
 	if len(parts) != 4 || parts[0] != "pbkdf2-sha256" {
-		return false
+		return 0, nil, nil, false
 	}
 	iter, err := strconv.Atoi(parts[1])
 	if err != nil || iter < 1 || iter > 10_000_000 {
-		return false
+		return 0, nil, nil, false
 	}
 	enc := base64.RawStdEncoding
 	salt, err1 := enc.DecodeString(parts[2])
-	want, err2 := enc.DecodeString(parts[3])
-	if err1 != nil || err2 != nil || len(want) == 0 {
+	key, err2 := enc.DecodeString(parts[3])
+	if err1 != nil || err2 != nil || len(key) == 0 {
+		return 0, nil, nil, false
+	}
+	return iter, salt, key, true
+}
+
+func checkPassword(stored, pw string) bool {
+	iter, salt, want, ok := parseHash(stored)
+	if !ok {
 		return false
 	}
 	got, err := pbkdf2.Key(sha256.New, pw, salt, iter, len(want))
@@ -65,8 +75,8 @@ func checkPassword(stored, pw string) bool {
 }
 
 func validHash(stored string) bool {
-	parts := strings.Split(stored, "$")
-	return len(parts) == 4 && parts[0] == "pbkdf2-sha256"
+	_, _, _, ok := parseHash(stored)
+	return ok
 }
 
 // ensureAdminPassword sets a random one-time password when there is no usable
@@ -215,11 +225,13 @@ type Net struct {
 }
 
 // ClientIP reads X-Forwarded-For from the right, since every entry to the
-// left of the ones our own proxies appended is whatever the client sent.
+// left of the ones our own proxies appended is whatever the client sent. Some
+// proxies (HAProxy, for one) add a second header line instead of appending to
+// the first, so all of them count.
 func (n Net) ClientIP(r *http.Request) string {
 	if n.TrustHops > 0 {
 		var parts []string
-		for _, p := range strings.Split(r.Header.Get("X-Forwarded-For"), ",") {
+		for _, p := range strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",") {
 			if p = strings.TrimSpace(p); p != "" {
 				parts = append(parts, p)
 			}

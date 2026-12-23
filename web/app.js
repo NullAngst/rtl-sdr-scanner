@@ -63,7 +63,9 @@ async function act(fn, okMsg) {
   }
 }
 
-function mhz(hz) { return (hz / 1e6).toFixed(4); }
+// At least four decimals, never rounded. The edit form uses this too, so a
+// rounded 453.00625 would get saved back as a different frequency.
+function mhz(hz) { return (hz / 1e6).toFixed(6).replace(/0{1,2}$/, ''); }
 
 // "162.400" is MHz. Anything over 3000 is taken as Hz, since the old
 // version wanted Hz and the RTL-SDR tops out around 2200 MHz.
@@ -101,7 +103,7 @@ function drawLevel(db, open) {
   const tag = $('sql-tag');
   tag.textContent = running ? (open ? 'SQL OPEN' : 'SQL CLOSED') : 'SQL --';
   tag.classList.toggle('open', !!(running && open));
-  $('dot').className = 'dot' + (!running ? '' : open ? ' open' : ' scan');
+  $('dot').className = 'dot' + (running ? (open ? ' open' : ' scan') : state && state.error ? ' err' : '');
 }
 
 // ---------- render ----------
@@ -114,7 +116,6 @@ function render(s) {
   if (s.running) label = !ch ? 'NO CHANNELS' : s.held ? 'HOLDING' : 'SCANNING';
   $('state-label').textContent = label;
   $('progress').textContent = s.running && ch && s.total ? `CH ${s.pos} / ${s.total}` : '';
-  if (!s.running) $('dot').className = s.error ? 'dot err' : 'dot';
 
   $('freq-big').textContent = ch ? mhz(ch.freq) : '---.----';
   $('freq-name').textContent = ch ? ch.label : (s.running ? 'NOTHING TO SCAN' : 'NOT SCANNING');
@@ -143,11 +144,26 @@ function render(s) {
   $('sys-listen').textContent = s.listeners;
   $('sys-sq').textContent = { audio: 'Audio level', diff: 'Level swing', rf: 'RF carrier' }[s.squelch_mode] || s.squelch_mode;
 
-  if (!s.running) drawLevel(-100, false);
+  // Every time, or the last channel's reading stays up while the next one starts.
+  drawLevel(s.running ? s.level : -100, s.running && s.open);
   renderChannels(s.channels, ch && s.running ? ch.id : null);
 }
 
+// Channels whose Del button was clicked once, with the timer that disarms it.
+const pendingDelete = new Map();
+function delButton(id) { return document.querySelector(`.ch-item[data-id="${CSS.escape(id)}"] [data-action="del"]`); }
+
+// The state comes in on every hop. Rebuilding the rows each time would eat
+// clicks that land halfway and take the keyboard focus away, so they are only
+// rebuilt when the list itself changed.
+let rowsKey = '';
 function renderChannels(list, activeId) {
+  const key = JSON.stringify([isAdmin, list]);
+  if (key !== rowsKey) { rowsKey = key; buildRows(list); }
+  for (const li of $('ch-list').children) li.classList.toggle('active', li.dataset.id === activeId);
+}
+
+function buildRows(list) {
   const ul = $('ch-list');
   ul.replaceChildren();
   const locked = list.filter(c => c.lockout).length;
@@ -159,7 +175,6 @@ function renderChannels(list, activeId) {
   list.forEach((c, i) => {
     const li = el('li', 'ch-item');
     li.dataset.id = c.id;
-    if (c.id === activeId) li.classList.add('active');
     if (c.lockout) li.classList.add('locked');
     if (isAdmin) { li.classList.add('admin'); li.title = 'Click to tune and hold'; }
 
@@ -177,7 +192,7 @@ function renderChannels(list, activeId) {
       };
       const up = btn('▲', 'up'); up.disabled = i === 0; up.title = 'Move up';
       const dn = btn('▼', 'down'); dn.disabled = i === list.length - 1; dn.title = 'Move down';
-      b.append(up, dn, btn('Edit', 'edit'), btn(c.lockout ? 'Unlock' : 'Lock', 'lock', c.lockout ? 'on' : ''), btn('Del', 'del', 'danger'));
+      b.append(up, dn, btn('Edit', 'edit'), btn(c.lockout ? 'Unlock' : 'Lock', 'lock', c.lockout ? 'on' : ''), btn(pendingDelete.has(c.id) ? 'Sure?' : 'Del', 'del', 'danger'));
       li.append(b);
     }
     ul.append(li);
@@ -205,7 +220,8 @@ audio.preload = 'none';
 let wantAudio = false;
 let retryTimer;
 
-audio.volume = parseFloat(store.get('volume', '0.8')) || 0.8;
+const savedVol = parseFloat(store.get('volume', '0.8'));
+audio.volume = savedVol >= 0 && savedVol <= 1 ? savedVol : 0.8; // 0 is a real setting
 $('vol').value = audio.volume;
 $('vol-pct').textContent = Math.round(audio.volume * 100) + '%';
 $('vol').addEventListener('input', e => {
@@ -367,7 +383,6 @@ $('ch-form').addEventListener('submit', e => {
 });
 
 // One listener for every row button.
-const pendingDelete = new Map();
 $('ch-list').addEventListener('click', e => {
   if (!isAdmin) return;
   const li = e.target.closest('.ch-item');
@@ -392,7 +407,11 @@ $('ch-list').addEventListener('click', e => {
         act(() => api('DELETE', path), 'Channel removed');
       } else {
         btn.textContent = 'Sure?';
-        pendingDelete.set(id, setTimeout(() => { pendingDelete.delete(id); btn.textContent = 'Del'; }, 3000));
+        pendingDelete.set(id, setTimeout(() => {
+          pendingDelete.delete(id);
+          const b = delButton(id); // the row may have been rebuilt since
+          if (b) b.textContent = 'Del';
+        }, 3000));
       }
       break;
   }

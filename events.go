@@ -39,9 +39,10 @@ func (h *Hub) Publish(event string, v any) {
 	}
 }
 
-// Serve streams events. first is sent before anything else so a fresh page
-// has the full state right away.
-func (h *Hub) Serve(w http.ResponseWriter, r *http.Request, first []byte) {
+// Serve streams events. What first returns is sent before anything else, so a
+// fresh page has the full state right away. It is called after the page is
+// registered, so a change in between is not missed.
+func (h *Hub) Serve(w http.ResponseWriter, r *http.Request, first func() []byte) {
 	rc := http.NewResponseController(w)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
@@ -61,10 +62,18 @@ func (h *Hub) Serve(w http.ResponseWriter, r *http.Request, first []byte) {
 		h.mu.Unlock()
 	}()
 
-	if _, err := w.Write(append([]byte("retry: 3000\n\n"), first...)); err != nil {
+	// The deadline gets rid of pages that vanished without closing the
+	// connection, like a phone that lost signal.
+	send := func(b []byte) error {
+		_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Second))
+		if _, err := w.Write(b); err != nil {
+			return err
+		}
+		return rc.Flush()
+	}
+	if err := send(append([]byte("retry: 3000\n\n"), first()...)); err != nil {
 		return
 	}
-	_ = rc.Flush()
 
 	keep := time.NewTicker(20 * time.Second)
 	defer keep.Stop()
@@ -76,16 +85,13 @@ func (h *Hub) Serve(w http.ResponseWriter, r *http.Request, first []byte) {
 			if !ok {
 				return
 			}
-			if _, err := w.Write(frame); err != nil {
+			if err := send(frame); err != nil {
 				return
 			}
 		case <-keep.C:
-			if _, err := w.Write([]byte(": keepalive\n\n")); err != nil {
+			if err := send([]byte(": keepalive\n\n")); err != nil {
 				return
 			}
-		}
-		if err := rc.Flush(); err != nil {
-			return
 		}
 	}
 }

@@ -78,6 +78,8 @@ func TestDemodRates(t *testing.T) {
 		{"wbfm", 32000, 160000},
 		{"wbfm", 16000, 176000},
 		{"usb", 22050, 22050},
+		// Never narrower than 16 kHz, or FM falls apart slightly off frequency.
+		{"fm", 11025, 22050},
 	}
 	for _, c := range cases {
 		in, out := demodRates(c.mode, c.out)
@@ -115,6 +117,14 @@ func TestPassword(t *testing.T) {
 		if checkPassword(bad, "x") {
 			t.Fatalf("accepted %q", bad)
 		}
+		// Nothing can log in with these, so they have to trigger a new
+		// one-time password.
+		if validHash(bad) {
+			t.Fatalf("%q counts as a usable hash", bad)
+		}
+	}
+	if !validHash(h) {
+		t.Fatal("a real hash does not count as usable")
 	}
 }
 
@@ -132,6 +142,20 @@ func TestCleanChannel(t *testing.T) {
 	c, _ = cleanChannel(Channel{Freq: 162400000})
 	if c.Label != "162.4000 MHz" || c.Mode != "fm" {
 		t.Fatalf("defaults wrong: %+v", c)
+	}
+}
+
+func TestMHz(t *testing.T) {
+	for freq, want := range map[int64]string{
+		162400000:  "162.4000",
+		453006250:  "453.00625",
+		118008333:  "118.008333",
+		500000:     "0.5000",
+		1090000000: "1090.0000",
+	} {
+		if got := mhz(freq); got != want {
+			t.Errorf("%d: got %s want %s", freq, got, want)
+		}
 	}
 }
 
@@ -168,23 +192,65 @@ func TestSanitizeSettings(t *testing.T) {
 func TestStoreRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
-	st := loadStore(path)
+	st := mustLoad(t, path)
 	if err := st.Update(func(c *Config) error {
 		c.Channels = append(c.Channels, Channel{ID: "a", Freq: 162400000, Label: "WX", Mode: "fm"})
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	again := loadStore(path).Snapshot()
+	again := mustLoad(t, path).Snapshot()
 	if len(again.Channels) != 1 || again.Channels[0].Label != "WX" {
 		t.Fatalf("reload: %+v", again)
 	}
 	// A broken file gets moved aside, not overwritten.
 	os.WriteFile(path, []byte("{nope"), 0o600)
-	_ = loadStore(path)
+	mustLoad(t, path)
 	matches, _ := filepath.Glob(path + ".broken-*")
 	if len(matches) != 1 {
 		t.Fatalf("broken config not moved aside: %v", matches)
+	}
+}
+
+func mustLoad(t *testing.T, path string) *Store {
+	t.Helper()
+	st, err := loadStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// One value of the wrong type must not cost the channels and the password.
+func TestConfigWrongType(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	raw := `{"admin_hash":"keep","channels":[{"id":"a","freq":162400000,"label":"WX","mode":"fm"}],
+	"settings":{"gain":40,"dwell":7}}`
+	os.WriteFile(path, []byte(raw), 0o600)
+	for range 2 { // the second start has nothing left to complain about
+		cfg := mustLoad(t, path).Snapshot()
+		if len(cfg.Channels) != 1 || cfg.AdminHash != "keep" || cfg.Settings.Gain != "auto" || cfg.Settings.Dwell != 7 {
+			t.Fatalf("got %+v", cfg)
+		}
+	}
+	matches, _ := filepath.Glob(path + ".broken-*")
+	if len(matches) != 1 {
+		t.Fatalf("want one copy of the original, got %v", matches)
+	}
+	if kept, _ := os.ReadFile(matches[0]); string(kept) != raw {
+		t.Fatalf("copy differs from the original: %s", kept)
+	}
+}
+
+// A config that cannot be opened is not broken, so it has to stay put.
+func TestConfigUnreadable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	os.Mkdir(path, 0o755) // a directory fails to read for root too
+	if _, err := loadStore(path); err == nil {
+		t.Fatal("no error for a config that cannot be read")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("it was moved: %v", err)
 	}
 }
 
@@ -251,6 +317,12 @@ func TestClientIP(t *testing.T) {
 	}
 	if ip := (Net{TrustHops: 2}).ClientIP(r); ip != "6.6.6.6" {
 		t.Fatalf("two hops: %s", ip)
+	}
+	// HAProxy adds its own header line below the one the client sent.
+	r.Header.Set("X-Forwarded-For", "6.6.6.6")
+	r.Header.Add("X-Forwarded-For", "203.0.113.9")
+	if ip := (Net{TrustHops: 1}).ClientIP(r); ip != "203.0.113.9" {
+		t.Fatalf("separate header lines: %s", ip)
 	}
 }
 

@@ -1,14 +1,11 @@
-.git
-.gitignore
-.dockerignore
-README.md
-LICENSE
-__pycache__
-*.pyc
-*.pyo
-.venv
-venv
+# What go build and the release workflow leave behind
+/rtl-sdr-scanner
+/dist/
+
+# A local config holds the password hash
+/config.json
+/config.json.broken-*
+
 .env
 .idea
 .vscode
-docker-compose.yml

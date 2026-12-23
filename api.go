@@ -90,7 +90,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok\n")) })
 	mux.HandleFunc("GET /stream.mp3", s.handleStream)
 	mux.HandleFunc("GET /api/events", func(w http.ResponseWriter, r *http.Request) {
-		s.hub.Serve(w, r, sseFrame("state", s.state()))
+		s.hub.Serve(w, r, func() []byte { return sseFrame("state", s.state()) })
 	})
 	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, s.state()) })
 
@@ -239,8 +239,12 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if n := len([]rune(body.Password)); n < minPassword || len(body.Password) > 512 {
+	if len([]rune(body.Password)) < minPassword {
 		writeErr(w, http.StatusBadRequest, "password must be at least 8 characters")
+		return
+	}
+	if len(body.Password) > 512 {
+		writeErr(w, http.StatusBadRequest, "password is too long, 512 bytes is the limit")
 		return
 	}
 	hash, err := hashPassword(body.Password)
@@ -261,7 +265,9 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) send(r *http.Request, c command) error {
-	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	// Not cut short when the browser goes away: by the time this runs the
+	// change is saved, and the scanner has to hear about it either way.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 8*time.Second)
 	defer cancel()
 	err := s.scan.Send(ctx, c)
 	s.markDirty()
@@ -335,21 +341,28 @@ func (s *Server) handleAddChannel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if err := s.store.Update(func(c *Config) error {
+	err = s.store.Update(func(c *Config) error {
 		if len(c.Channels) >= 500 {
-			return errors.New("500 channels is the limit")
+			return errTooMany
 		}
 		c.Channels = append(c.Channels, ch)
 		return nil
-	}); err != nil {
+	})
+	if errors.Is(err, errTooMany) {
 		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	} else if err != nil {
+		writeErr(w, 500, err.Error())
 		return
 	}
 	s.channelsChanged(r)
 	writeJSON(w, http.StatusCreated, ch)
 }
 
-var errNoChannel = errors.New("no such channel")
+var (
+	errNoChannel = errors.New("no such channel")
+	errTooMany   = errors.New("500 channels is the limit")
+)
 
 func (s *Server) handleEditChannel(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
@@ -443,8 +456,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
-	old := s.store.Snapshot().Settings
-	next := old
+	next := s.store.Snapshot().Settings
 	if err := readJSON(r, &next); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -459,7 +471,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.audio.SetRate(next.SampleRate)
-	_ = s.send(r, command{kind: cmdReload, radio: radioChanged(old, next)})
+	_ = s.send(r, command{kind: cmdReload})
 	writeJSON(w, 200, next)
 }
 

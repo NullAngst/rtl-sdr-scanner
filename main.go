@@ -81,7 +81,11 @@ func main() {
 		}
 	}
 
-	store := loadStore(env("CONFIG_FILE", "/data/config.json"))
+	cfgPath := env("CONFIG_FILE", "/data/config.json")
+	store, err := loadStore(cfgPath)
+	if err != nil {
+		log.Fatalf("config: cannot read %s: %v. Fix that or point CONFIG_FILE somewhere else", cfgPath, err)
+	}
 	ensureAdminPassword(store)
 	cfg := store.Snapshot()
 

@@ -28,6 +28,12 @@ services:
     devices:
       - /dev/bus/usb:/dev/bus/usb
     # privileged: true
+    # Every hop logs a dozen lines, and Docker keeps logs forever by default.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   rtl_sdr_data:
