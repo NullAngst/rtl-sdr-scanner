@@ -2,7 +2,7 @@
 
 Format: [Better Changelogs](https://github.com/NullAngst/Better_Changelogs)
 
-## 2026.12.23 - Bug fixes, faster audio start
+## 2026.12.23 - V1.1.0 - Bug fixes, faster audio start
 
 * SECURITY: Fixed the login limit being easy to get around behind a proxy that adds its own X-Forwarded-For line instead of extending the existing one, like HAProxy. The server read the line the visitor sent.
 * Fixed Apply settings doing nothing. The browser rejected the default dwell and swing values and blocked the form without a message, so with those defaults in place no setting could be changed from the page.

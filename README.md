@@ -135,7 +135,7 @@ Then change the `image:` line in `docker-compose.yml` to `image: rtl-sdr-scanner
 ## Making a release
 
 1. Go to the repo's **Releases** page and click **Draft a new release**.
-2. Under **Choose a tag**, type a new tag like `v1.1.0` and pick **Create new tag on publish**.
+2. Under **Choose a tag**, type a new tag like `V1.1.0` and pick **Create new tag on publish**.
 3. Fill in the notes and click **Publish release**.
 4. Go to **Actions**, click the **build** workflow, then **Run workflow**.
 5. Under **Use workflow from**, pick the tag you just made, since the workflow builds from whatever you pick there. Click **Run workflow**.
