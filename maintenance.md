@@ -9,7 +9,7 @@ Do this every couple of months. Most of it is checking that nothing upstream mov
    - **gofmt / vet / test**: something in the code, or a new Go release got stricter. Read the message, fix, push.
    - **Docker build**: `golang:alpine` or `debian:stable-slim` changed under it, or a package got renamed. See step 3.
    - An action version is gone: see step 2.
-3. If it's green but old, push any small change (or run the workflow by hand on `main`) so you know it still builds today.
+3. If it's green but old, push any small change (or run the workflow by hand on `main`) so you know it still builds today. Run by hand on `main`, the **check** job is the one that has to be green; **release** fails there on purpose, since it only accepts a tag.
 
 ## 2. GitHub Actions versions
 
@@ -36,7 +36,7 @@ The automated tests use no dongle, so this is the part only you can do.
 1. Update the stack in Portainer (**Pull and redeploy**) or `docker compose pull && docker compose up -d`.
 2. Check the log: no `WARNING: ... not found` lines, and an `audio: encoding` line.
 3. Start a scan and watch it hop. Each hop logs `scan: <freq>`. Hops should take 1 to 3 seconds.
-4. Open the page on a phone and on a desktop browser, press **Listen**, and make sure audio starts within a few seconds.
+4. Open the page on a phone and on a desktop browser, press **Listen**, and make sure audio starts within a second or two.
 5. Park on a busy channel and check the meter reads and the squelch opens.
 
 If rtl_fm misbehaves after an update (it tunes wrong, gives no audio, or prints new errors), compare against `rtl_fm` run by hand on the host. A changed `rtl_fm` flag would need a change in `rtlArgs()` in `scanner.go`.
@@ -52,7 +52,7 @@ Load the page in current Firefox and Chrome (and Safari if you have it) and swit
 
 ## 7. Record it
 
-Add an entry to `changes.md` for anything you changed, in the same format as the others.
+Add an entry to `CHANGELOG.md` for anything you changed, in the same format as the others.
 
 ## Where things live
 
@@ -67,4 +67,7 @@ Add an entry to `changes.md` for anything you changed, in the same format as the
 | `events.go` | Live updates to the page (Server-Sent Events) |
 | `api.go` | HTTP routes |
 | `web/` | The page: `index.html`, `app.js`, `style.css`, fonts |
-| `scanner_test.go` | Tests, run with `go test ./...` |
+| `scanner_test.go` | Tests for the parts that need no processes, run with `go test ./...` |
+| `scan_loop_test.go` | Tests for the scan loop against a fake rtl_fm built into the test program |
+| `audio_test.go` | Tests for the audio buffering and the listener fan-out |
+| `page_test.go` | Tests for the settings form and the live updates |

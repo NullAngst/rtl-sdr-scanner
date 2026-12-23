@@ -48,7 +48,6 @@ const (
 type command struct {
 	kind  cmdKind
 	id    string // cmdTune
-	radio bool   // cmdReload: rtl_fm settings changed
 	reply chan error
 }
 
@@ -59,6 +58,7 @@ type Scanner struct {
 	store *Store
 	audio *Audio
 	bin   string
+	retry time.Duration // wait between a failed rtl_fm and the next try
 	cmds  chan command
 
 	onChange func()
@@ -73,6 +73,7 @@ func newScanner(store *Store, audio *Audio, bin string) *Scanner {
 		store:    store,
 		audio:    audio,
 		bin:      bin,
+		retry:    time.Second,
 		cmds:     make(chan command, 16),
 		onChange: func() {},
 		onLevel:  func(float64, bool) {},
@@ -96,6 +97,13 @@ func (s *Scanner) update(fn func(st *Status)) {
 	fn(&s.st)
 	s.mu.Unlock()
 	s.onChange()
+}
+
+// clearError takes an old rtl_fm error off the page once rtl_fm works again.
+func (s *Scanner) clearError() {
+	if s.Status().Error != "" {
+		s.update(func(st *Status) { st.Error = "" })
+	}
 }
 
 // Send hands a command to the scanner and waits for it to be accepted.
@@ -219,6 +227,11 @@ func (s *Scanner) Run(ctx context.Context) {
 			s.idle(ctx, rs)
 			continue
 		}
+		if ch.ID != rs.curID {
+			// The channel being held is gone, so there is nothing to hold.
+			// Without this the scan would park on whatever took its place.
+			rs.held = false
+		}
 		rs.curID, rs.hint = ch.ID, idx
 		pos, total := position(cfg.Channels, ch.ID)
 		s.update(func(st *Status) {
@@ -226,9 +239,14 @@ func (s *Scanner) Run(ctx context.Context) {
 			st.Running, st.Held, st.Channel, st.Pos, st.Total = true, rs.held, &c, pos, total
 			st.Open, st.Level = false, floorDB
 		})
-		log.Printf("scan: %.4f MHz %s [%s]", float64(ch.Freq)/1e6, ch.Label, strings.ToUpper(ch.Mode))
+		log.Printf("scan: %s MHz %s [%s]", mhz(ch.Freq), ch.Label, strings.ToUpper(ch.Mode))
 
 		res := s.listen(ctx, rs, ch, cfg.Settings)
+		if res.kind != resFail {
+			// rtl_fm ran until we ended it. Only failures in a row count, or
+			// one hiccup an hour would stop an overnight scan.
+			rs.failures = 0
+		}
 		switch res.kind {
 		case resAdvance:
 			rs.curID, rs.hint = next(s.store.Snapshot().Channels, rs)
@@ -251,7 +269,7 @@ func (s *Scanner) Run(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(time.Second):
+			case <-time.After(s.retry):
 			}
 		}
 	}
@@ -277,7 +295,9 @@ func (s *Scanner) idle(ctx context.Context, rs *runState) {
 			})
 			reply(c, nil)
 		case cmdTune:
-			if err := s.startCheck(); err != nil {
+			// No check for active channels here: tuning to a locked-out one is
+			// fine, even when every channel is locked out.
+			if err := s.radioCheck(); err != nil {
 				reply(c, err)
 				return
 			}
@@ -295,9 +315,16 @@ func (s *Scanner) idle(ctx context.Context, rs *runState) {
 	}
 }
 
-func (s *Scanner) startCheck() error {
+func (s *Scanner) radioCheck() error {
 	if _, err := exec.LookPath(s.bin); err != nil {
 		return fmt.Errorf("rtl_fm not found (%s)", s.bin)
+	}
+	return nil
+}
+
+func (s *Scanner) startCheck() error {
+	if err := s.radioCheck(); err != nil {
+		return err
 	}
 	if len(activeChannels(s.store.Snapshot().Channels)) == 0 {
 		return errors.New("no channels to scan, add one or clear a lockout")
@@ -325,13 +352,16 @@ type result struct {
 // rtl_fm's resampler averages rate_in/rate_out samples using integer
 // division, so a ratio that is not a whole number costs level and adds
 // distortion. Every rate here is an exact multiple of the output rate.
+//
+// The -s rate is also the channel filter's width. 16 kHz is the floor for
+// narrowband: with 5 kHz deviation, anything less wraps around and turns to
+// noise once the dongle is about 500 Hz off frequency.
 func demodRates(mode string, out int) (int, int) {
-	target := 16000
+	const narrow, wide = 16000, 170000
 	if mode == "wbfm" {
-		target = 170000
+		return out * int(math.Round(wide/float64(out))), out
 	}
-	mult := max(1, int(math.Round(float64(target)/float64(out))))
-	return out * mult, out
+	return out * ((narrow + out - 1) / out), out
 }
 
 func rtlArgs(ch Channel, set Settings) []string {
@@ -443,6 +473,7 @@ func (s *Scanner) listen(ctx context.Context, rs *runState, ch Channel, set Sett
 	var (
 		buf         []byte
 		gotData     bool
+		healthy     bool
 		lastData    time.Time
 		closedSince time.Time
 		lastEmit    time.Time
@@ -450,19 +481,39 @@ func (s *Scanner) listen(ctx context.Context, rs *runState, ch Channel, set Sett
 	tick := time.NewTicker(blockMS * time.Millisecond)
 	defer tick.Stop()
 
-	emit := func(db float64, open bool, force bool) {
+	emit := func(db float64, open bool) {
 		now := time.Now()
 		s.mu.Lock()
 		changed := s.st.Open != open
 		s.st.Level, s.st.Open = db, open
 		s.mu.Unlock()
-		if force || changed || now.Sub(lastEmit) >= 90*time.Millisecond {
+		if changed || now.Sub(lastEmit) >= 90*time.Millisecond {
 			lastEmit = now
 			s.onLevel(db, open)
 		}
 	}
+	// rtl_fm works: it sent audio, or it outlived the startup grace period.
+	works := func() {
+		if !healthy {
+			healthy = true
+			s.clearError()
+		}
+	}
+	// With one channel to scan there is nowhere to go, and restarting rtl_fm on
+	// the same frequency only means missing 1-3 s of it.
+	nowhereToGo := func() bool {
+		id, _ := next(s.store.Snapshot().Channels, rs)
+		return id == ch.ID
+	}
 	dwellUp := func(now time.Time) bool {
-		return !rs.held && !closedSince.IsZero() && now.Sub(closedSince) >= time.Duration(set.Dwell*float64(time.Second))
+		if rs.held || closedSince.IsZero() || now.Sub(closedSince) < time.Duration(set.Dwell*float64(time.Second)) {
+			return false
+		}
+		if nowhereToGo() {
+			closedSince = now
+			return false
+		}
+		return true
 	}
 
 	for {
@@ -483,15 +534,25 @@ func (s *Scanner) listen(ctx context.Context, rs *runState, ch Channel, set Sett
 				reply(c, nil)
 				return result{kind: resStop}
 			case cmdSkip:
+				if nowhereToGo() {
+					reply(c, errors.New("there is no other channel to skip to"))
+					continue
+				}
 				reply(c, nil)
-				log.Printf("scan: skipped %.4f MHz", float64(ch.Freq)/1e6)
+				log.Printf("scan: skipped %s MHz", mhz(ch.Freq))
 				return result{kind: resAdvance}
 			case cmdHold:
 				rs.held = !rs.held
 				closedSince = time.Time{}
-				log.Printf("scan: hold %v on %.4f MHz", rs.held, float64(ch.Freq)/1e6)
+				log.Printf("scan: hold %v on %s MHz", rs.held, mhz(ch.Freq))
 				s.update(func(st *Status) { st.Held = rs.held })
 				reply(c, nil)
+				if !rs.held && s.lockedOut(ch.ID) {
+					// Only the hold was keeping us here. Waiting for it to go
+					// quiet could take forever, noise being the usual reason
+					// for a lockout.
+					return result{kind: resAdvance}
+				}
 			case cmdTune:
 				rs.held = true
 				reply(c, nil)
@@ -516,7 +577,7 @@ func (s *Scanner) listen(ctx context.Context, rs *runState, ch Channel, set Sett
 					rs.curID = ""
 					return result{kind: resRetune}
 				}
-				if c.radio || cur.Freq != ch.Freq || cur.Mode != ch.Mode {
+				if radioChanged(set, cfg.Settings) || cur.Freq != ch.Freq || cur.Mode != ch.Mode {
 					return result{kind: resRetune}
 				}
 				set = cfg.Settings
@@ -533,12 +594,13 @@ func (s *Scanner) listen(ctx context.Context, rs *runState, ch Channel, set Sett
 			}
 			now := time.Now()
 			gotData, lastData = true, now
+			works()
 			buf = append(buf, b...)
 			for len(buf) >= block {
 				pcm := buf[:block]
 				db := levelDB(pcm)
 				open := det.feed(db)
-				emit(db, open, false)
+				emit(db, open)
 				if open || !set.MuteClosed {
 					s.audio.Push(set.SampleRate, pcm)
 				} else {
@@ -553,7 +615,7 @@ func (s *Scanner) listen(ctx context.Context, rs *runState, ch Channel, set Sett
 			}
 			buf = append([]byte(nil), buf...)
 			if dwellUp(now) {
-				log.Printf("scan: quiet for %.1fs on %.4f MHz, moving on", set.Dwell, float64(ch.Freq)/1e6)
+				log.Printf("scan: quiet for %.1fs on %s MHz, moving on", set.Dwell, mhz(ch.Freq))
 				return result{kind: resAdvance}
 			}
 
@@ -589,17 +651,31 @@ func (s *Scanner) listen(ctx context.Context, rs *runState, ch Channel, set Sett
 			if now.Sub(ref) < noDataGap {
 				continue
 			}
+			works()
 			det.reset()
-			emit(floorDB, false, false)
+			// Drop the partial block, or the tail of this transmission plays at
+			// the start of the next one. An odd byte is half a sample and has
+			// to stay, or everything after it is shifted by a byte.
+			buf = buf[len(buf)&^1:]
+			emit(floorDB, false)
 			if closedSince.IsZero() {
 				closedSince = now
 			}
 			if dwellUp(now) {
-				log.Printf("scan: no signal for %.1fs on %.4f MHz, moving on", set.Dwell, float64(ch.Freq)/1e6)
+				log.Printf("scan: no signal for %.1fs on %s MHz, moving on", set.Dwell, mhz(ch.Freq))
 				return result{kind: resAdvance}
 			}
 		}
 	}
+}
+
+func (s *Scanner) lockedOut(id string) bool {
+	for _, c := range s.store.Snapshot().Channels {
+		if c.ID == id {
+			return c.Lockout
+		}
+	}
+	return false
 }
 
 // stopProcess asks rtl_fm to exit and waits, so the dongle is free before the

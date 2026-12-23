@@ -1,0 +1,13 @@
+.git
+.github
+.gitignore
+.dockerignore
+.env
+.idea
+.vscode
+*.md
+*_test.go
+LICENSE
+docker-compose.yml
+dist
+rtl-sdr-scanner

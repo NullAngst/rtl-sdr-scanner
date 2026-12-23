@@ -132,6 +132,16 @@ func radioChanged(a, b Settings) bool {
 
 func finite(f float64) bool { return !math.IsNaN(f) && !math.IsInf(f, 0) }
 
+// mhz formats a frequency with at least four decimals and never rounds. Some
+// channels need six: 453.00625 MHz is a real one.
+func mhz(freq int64) string {
+	s := fmt.Sprintf("%d.%06d", freq/1e6, freq%1e6)
+	for range 2 {
+		s = strings.TrimSuffix(s, "0")
+	}
+	return s
+}
+
 func newID() string {
 	b := make([]byte, 6)
 	if _, err := rand.Read(b); err != nil {
@@ -152,7 +162,7 @@ func cleanLabel(s string, freq int64) string {
 		s = string(r[:80])
 	}
 	if s == "" {
-		s = fmt.Sprintf("%.4f MHz", float64(freq)/1e6)
+		s = mhz(freq) + " MHz"
 	}
 	return s
 }
@@ -183,31 +193,51 @@ type Store struct {
 	cfg  Config
 }
 
-func loadStore(path string) *Store {
+// loadStore reads the config, or starts from defaults if there is none. The
+// error is for a file that exists but cannot be opened: there is nothing wrong
+// with what is in it, so it is not touched.
+func loadStore(path string) (*Store, error) {
 	s := &Store{path: path, cfg: defaultConfig()}
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return s
+		return s, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := parseConfig(raw)
 	if err == nil {
-		var cfg Config
-		cfg, err = parseConfig(raw)
-		if err == nil {
-			s.cfg = cfg
-			return s
-		}
+		s.cfg = cfg
+		return s, nil
 	}
-	// A config that cannot be read gets moved aside rather than silently
+	// The original is kept under another name rather than silently
 	// overwritten, so nothing hand-edited is lost.
 	bad := fmt.Sprintf("%s.broken-%s", path, time.Now().Format("20060102-150405"))
+	var wrongType *json.UnmarshalTypeError
+	if errors.As(err, &wrongType) {
+		s.cfg = cfg
+		log.Printf("config: %v. Using defaults for values of the wrong type, the rest is kept", err)
+		if werr := os.WriteFile(bad, raw, 0o600); werr != nil {
+			log.Printf("config: could not keep a copy of the original: %v", werr)
+			return s, nil
+		}
+		log.Printf("config: the original is in %s", bad)
+		if werr := writeAtomic(path, cfg); werr != nil {
+			log.Printf("config: save failed: %v", werr)
+		}
+		return s, nil
+	}
 	if rerr := os.Rename(path, bad); rerr == nil {
 		log.Printf("config: %v. Moved it to %s and started from defaults", err, bad)
 	} else {
 		log.Printf("config: %v. Could not move it aside (%v), starting from defaults", err, rerr)
 	}
-	return s
+	return s, nil
 }
 
+// parseConfig returns a usable config alongside a *json.UnmarshalTypeError,
+// which means the JSON is fine but a value has the wrong type, like a number
+// where a string goes. Go skips those and reads everything else.
 func parseConfig(raw []byte) (Config, error) {
 	var probe map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &probe); err != nil {
@@ -219,15 +249,17 @@ func parseConfig(raw []byte) (Config, error) {
 			return migrateLegacy(probe), nil
 		}
 	}
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return Config{}, fmt.Errorf("cannot parse %s", err)
+	err := json.Unmarshal(raw, &cfg)
+	var wrongType *json.UnmarshalTypeError
+	if err != nil && !errors.As(err, &wrongType) {
+		return Config{}, fmt.Errorf("cannot parse %w", err)
 	}
 	if cfg.AdminUser == "" {
 		cfg.AdminUser = "admin"
 	}
 	cfg.Channels = cleanChannels(cfg.Channels)
 	cfg.Settings = sanitizeSettings(cfg.Settings)
-	return cfg, nil
+	return cfg, err
 }
 
 func cleanChannels(in []Channel) []Channel {

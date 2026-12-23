@@ -19,7 +19,7 @@ rtl_fm does the radio work and lame does the encoding. This program is a small G
 ## Honest limits
 
 - **Each hop costs 1 to 3 seconds.** rtl_fm can only listen to one frequency per run, so moving to the next channel means stopping it and starting a new one, and the dongle takes a moment to come up. A hardware scanner hops far faster. For a list of a few dozen channels it's fine. For hundreds, it's slow.
-- Audio runs 2 to 4 seconds behind live, since browsers buffer MP3 streams.
+- Audio runs about 5 seconds behind live, since browsers buffer MP3 streams.
 - One dongle, one admin account. Logins are kept in memory, so a restart logs you out.
 
 ## Prerequisites
@@ -61,6 +61,7 @@ While it's scanning:
 
 - **Hold** stops it moving on. **Resume** lets it go again.
 - **Skip** moves on right now, even mid-transmission.
+- With only one channel to scan it stays on that channel, since restarting rtl_fm on the same frequency would just miss a few seconds of it.
 - Click a channel row to tune straight to it and hold there.
 - **Lock** keeps a channel in the list but out of the scan, handy for one that's stuck on noise.
 - The arrows reorder the list, which is the scan order.
@@ -92,7 +93,7 @@ Pick one under Settings. Watch the meter on an empty channel while you tune it.
 | PPM correction | 0 | Your dongle's frequency error. `rtl_test -p` measures it |
 | Device | first dongle | Index or serial, only needed with more than one dongle on the host |
 
-Everything is stored in `/data/config.json` in the volume. You can hand-edit it with the container stopped. Bad values get replaced with defaults one at a time and logged, and a file that won't parse at all gets renamed to `config.json.broken-<date>` instead of being overwritten.
+Everything is stored in `/data/config.json` in the volume. You can hand-edit it with the container stopped. Bad values get replaced with defaults one at a time and logged, and a file that won't parse at all gets renamed to `config.json.broken-<date>` instead of being overwritten. A value of the wrong type, like `"gain": 40` where it should be `"gain": "40"`, also leaves a copy of your original under that name. If the file can't be opened, usually because another user owns it, the program says so and exits without touching it.
 
 ## Environment variables
 
@@ -102,7 +103,7 @@ Everything is stored in `/data/config.json` in the volume. You can hand-edit it 
 | `CONFIG_FILE` | `/data/config.json` | Config path |
 | `TRUST_PROXY` | unset | How many reverse proxies in front of it append to `X-Forwarded-For`. `1` for NPM, NPMPlus, nginx or Caddy alone, `2` with Cloudflare in front of that. Used for the login rate limit and secure cookies. LEAVE IT UNSET WHEN NOTHING IS IN FRONT, or anyone can fake their address past the rate limit |
 | `ALLOWED_ORIGINS` | unset | Extra origins allowed to send admin requests, comma separated. Only needed if your proxy rewrites the Host header |
-| `MAX_LISTENERS` | `25` | Concurrent audio streams |
+| `MAX_LISTENERS` | `25` | Concurrent audio streams, 64 kbps each |
 | `RTL_FM`, `LAME` | `rtl_fm`, `lame` | Paths, if they're not on PATH |
 | `TZ` | UTC | Time zone for log timestamps |
 
@@ -134,7 +135,7 @@ Then change the `image:` line in `docker-compose.yml` to `image: rtl-sdr-scanner
 ## Making a release
 
 1. Go to the repo's **Releases** page and click **Draft a new release**.
-2. Under **Choose a tag**, type a new tag like `v2.0.1` and pick **Create new tag on publish**.
+2. Under **Choose a tag**, type a new tag like `V1.1.0` and pick **Create new tag on publish**.
 3. Fill in the notes and click **Publish release**.
 4. Go to **Actions**, click the **build** workflow, then **Run workflow**.
 5. Under **Use workflow from**, pick the tag you just made, since the workflow builds from whatever you pick there. Click **Run workflow**.
